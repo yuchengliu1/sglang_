@@ -766,6 +766,25 @@ void tinygemm_kernel2(
   }
 }
 
+template <typename func_t>
+void parallel_tinygemm_tiles(int64_t blocks, const func_t& run_tiles) {
+#if defined(_OPENMP)
+  const int num_threads = std::min<int64_t>(blocks, at::get_num_threads());
+#pragma omp parallel num_threads(num_threads)
+  {
+    const int64_t team_size = omp_get_num_threads();
+    const int64_t tid = get_thread_num();
+    const int64_t blocks_per_thread = blocks / team_size;
+    const int64_t remainder = blocks % team_size;
+    const int64_t begin = tid * blocks_per_thread + std::min(tid, remainder);
+    const int64_t end = begin + blocks_per_thread + (tid < remainder);
+    run_tiles(begin, end);
+  }
+#else
+  run_tiles(0, blocks);
+#endif
+}
+
 // NB: fp8 scaled mm kernel implementation
 template <typename scalar_t, typename packed_t, typename param_t, typename func_t>
 void fp8_scaled_mm_kernel_impl(
@@ -790,15 +809,17 @@ void fp8_scaled_mm_kernel_impl(
   const int64_t MB = div_up(M, BLOCK_M);
   const int64_t NB = div_up(N, BLOCK_N);
 
-  const bool use_brgemm = can_use_brgemm<packed_t>(M);
+  const bool use_brgemm = buffer != nullptr;
   const int64_t packed_K = get_row_size<packed_t>(K);
 
-  // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
-    parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
-      int tid = get_thread_num();
-      scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+    auto run_tiles = [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+      scalar_t* __restrict__ Btmp = nullptr;
+      float* __restrict__ Ctmp = nullptr;
+      if (use_brgemm) {
+        Btmp = buffer + get_thread_num() * buffer_size_per_thread;
+        Ctmp = reinterpret_cast<float*>(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K);
+      }
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const param_t* scale_ptr = scales2 + scale_offset_per_block(nb);
@@ -815,10 +836,10 @@ void fp8_scaled_mm_kernel_impl(
             /*   A            */ mat1 + mb_start * mat1_strideM,
             /*   B            */ mat2 + nb_start * packed_K,  // nb * BLOCK_N * K
             /*   C            */ out + mb_start * out_strideM + nb_start,
-            /*   Btmp         */ Btmp + nb_offset * BLOCK_N * K,
+            /*   Btmp         */ use_brgemm ? Btmp + nb_offset * BLOCK_N * K : nullptr,
             /*   Ctmp         */ Ctmp,
             /*   scale        */ scale_ptr,
-            /*   bias         */ bias + nb_start,
+            /*   bias         */ has_bias ? bias + nb_start : nullptr,
             /*   M            */ mb_size,
             /*   N            */ nb_size,
             /*   K            */ K,
@@ -834,7 +855,13 @@ void fp8_scaled_mm_kernel_impl(
       if (use_brgemm) {
         at::native::cpublas::brgemm_release();
       }
-    });
+    };
+
+    if (use_brgemm) {
+      parallel_2d(MB, NB, run_tiles);
+    } else if (MB != 0 && NB != 0) {
+      parallel_tinygemm_tiles(NB, [&](int64_t begin, int64_t end) { run_tiles(0, MB, begin, end); });
+    }
   });
 }
 
@@ -1047,9 +1074,11 @@ at::Tensor fp8_scaled_mm_cpu(
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
 
   constexpr int64_t BLOCK_M = block_size_m();
-  int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  const int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
+  at::Tensor buffer;
+  if (can_use_brgemm<at::Float8_e4m3fn>(M)) {
+    buffer = at::empty({at::get_num_threads(), size_per_thread}, mat1.options());
+  }
   const float* bias_ptr = nullptr;
   if (bias.has_value()) {
     CHECK_EQ(bias.value().size(0), N);
@@ -1071,7 +1100,7 @@ at::Tensor fp8_scaled_mm_cpu(
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scales2.data_ptr<float>(),
         bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        buffer.defined() ? buffer.data_ptr<scalar_t>() : nullptr,
         M,
         N,
         K,
@@ -1079,7 +1108,7 @@ at::Tensor fp8_scaled_mm_cpu(
         out.stride(0),
         block_size_N,
         block_size_K,
-        buffer.size(-1),
+        size_per_thread,
         per_channel,
         [&](int64_t nb) {
           return per_channel ? nb * BLOCK_N * scale_size_K : (nb / blocks_n_per_group) * scale_size_K;
